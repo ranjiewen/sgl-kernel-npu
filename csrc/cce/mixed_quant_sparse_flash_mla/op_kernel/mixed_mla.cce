@@ -14,6 +14,11 @@ constexpr int kProbabilityL1 = kQueryL1 + kHeads * kDimension;
 constexpr int kPartial = 8192, kAccumulator = 73728, kProbability = 139264;
 constexpr int kStats = 143360, kRaw = 147456, kNz = 182272;
 constexpr int kRawBytes = 17408, kNzBytes = 33792;
+// The unused UB tail holds at most 768 indices and two 64-entry tables.
+constexpr int kMetadata = kNz + 2 * kNzBytes;
+static_assert(kMetadata + 3584 <= 253952, "resident indices and page tables");
+constexpr int kValid = kStats + 3072;
+static_assert(kValid + 512 <= kRaw, "two validity staging banks");
 static_assert(kNz + 2 * kNzBytes <= 253952, "UB including the VF reserve");
 static_assert((kProbabilityL1 + 2 * kHeads * kKeys) * 2 <= 512 * 1024, "L1 budget");
 
@@ -132,15 +137,42 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
     vsts(slot, indices, 0, __cce_simd::NORM_B32, mask);
     vsts(flag, flags, 0, __cce_simd::NORM_B32, mask);
 }
-[aicore] inline void gather(const Cache &cache, int request, int token, int tile, int slot)
+[aicore] inline bool prefetch_metadata(const Params &p, int request, int token)
+{
+    if (p.original.topk > 768 || p.compressed.topk > 768 || ((p.original.topk + 7) & ~7) + ((p.compressed.topk + 7) & ~7) > 768 || p.original.table_width > 64 || p.compressed.table_width > 64)
+        return false;
+    auto storage = (__ubuf__ int32_t *)get_imm(kMetadata);
+    if (p.original.topk) copy_gm_to_ubuf_align_v2(storage,
+        (__gm__ int32_t *)p.original.indices + int64_t(token) * p.original.topk,
+        0, 1, p.original.topk * 4, 0, 0, false, 0, 0, 0);
+    if (p.compressed.topk) copy_gm_to_ubuf_align_v2(storage + ((p.original.topk + 7) & ~7),
+        (__gm__ int32_t *)p.compressed.indices + int64_t(token) * p.compressed.topk,
+        0, 1, p.compressed.topk * 4, 0, 0, false, 0, 0, 0);
+    if (p.original.table_width) copy_gm_to_ubuf_align_v2(storage + 768,
+        (__gm__ int32_t *)p.original.table + int64_t(request) * p.original.table_width,
+        0, 1, p.original.table_width * 4, 0, 0, false, 0, 0, 0);
+    if (p.compressed.table_width) copy_gm_to_ubuf_align_v2(storage + 832,
+        (__gm__ int32_t *)p.compressed.table + int64_t(request) * p.compressed.table_width,
+        0, 1, p.compressed.table_width * 4, 0, 0, false, 0, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    return true;
+}
+__simd_vf__ inline void stage_indices(__ubuf__ int32_t *destination, __ubuf__ int32_t *source)
+{
+    vector_s32 value;
+    vlds(value, source, 0, __cce_simd::NORM);
+    vsts(value, destination, 0, __cce_simd::NORM_B32, pset_b32(__cce_simd::PAT_VL32));
+}
+[aicore] inline void issue_gather(const Cache &cache, int request, int token, int tile, int slot,
+                                  bool resident, int index_base, int table_base)
 {
     int bank = tile & 1;
     // Wait only when this NZ staging bank is about to be reused.
     if (bank == 0) wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
     else wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
     auto raw = (__ubuf__ uint8_t *)get_imm(kRaw) + bank * kRawBytes;
-    auto nz = (__ubuf__ bfloat16_t *)get_imm(kNz) + bank * (kNzBytes / 2);
-    auto valid = (__ubuf__ uint16_t *)stats(128);
+    auto valid = (__ubuf__ uint16_t *)get_imm(kValid) + bank * 128;
     auto scales = (__ubuf__ bfloat16_t *)stats(256);
     // Keep each tile's validity beside its L1 ring slot. QK-ready is issued
     // only after both gathers finish, so both V consumers can reuse these
@@ -149,27 +181,36 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
     uint32_t valid_bits = 0;
     int start = tile * kKeys + get_subblockid() * kGatherRows;
     auto indices = (__ubuf__ int32_t *)stats(192);
-    // Page metadata occupies scale scratch only until dequantization starts.
-    // The gather's trailing MTE3->S fence protects the next reuse.
-    auto table = cache.table_width <= 64 ? (__ubuf__ int32_t *)scales : nullptr;
+    // The fallback page table shares scale scratch. finish_gather completes
+    // its Vector reader before the next issue can reuse this region.
+    auto table = resident ? (__ubuf__ int32_t *)get_imm(kMetadata) + table_base
+                          : cache.table_width <= 64 ? (__ubuf__ int32_t *)scales : nullptr;
     int count = cache.topk - start;
     if (count < 0) count = 0;
     if (count > kGatherRows) count = kGatherRows;
-    for (int r = count; r < kGatherRows; ++r) indices[r] = -1;
-    if (count) copy_gm_to_ubuf_align_v2(indices,
-        (__gm__ int32_t *)cache.indices + int64_t(token) * cache.topk + start,
-        0, 1, count * 4, 0, 0, false, 0, 0, 0);
-    if (table) copy_gm_to_ubuf_align_v2(table,
-        (__gm__ int32_t *)cache.table + int64_t(request) * cache.table_width,
-        0, 1, cache.table_width * 4, 0, 0, false, 0, 0, 0);
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    if (resident) {
+        stage_indices(indices, (__ubuf__ int32_t *)get_imm(kMetadata) + index_base + start);
+    } else {
+        for (int r = count; r < kGatherRows; ++r) indices[r] = -1;
+        if (count) copy_gm_to_ubuf_align_v2(indices,
+            (__gm__ int32_t *)cache.indices + int64_t(token) * cache.topk + start,
+            0, 1, count * 4, 0, 0, false, 0, 0, 0);
+        if (table) copy_gm_to_ubuf_align_v2(table,
+            (__gm__ int32_t *)cache.table + int64_t(request) * cache.table_width,
+            0, 1, cache.table_width * 4, 0, 0, false, 0, 0, 0);
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    }
     int topk_limit = cache.topk_lengths ? ((__gm__ int32_t *)cache.topk_lengths)[token] : cache.topk;
     int64_t length = cache.lengths ? ((__gm__ int32_t *)cache.lengths)[request]
                                   : int64_t(cache.table_width) * cache.page_size;
     bool vector_slots = table && (cache.page_size & (cache.page_size - 1)) == 0
                         && int64_t(cache.pages) * cache.page_size <= 2147483647
                         && int64_t(cache.table_width) * cache.page_size <= 2147483647;
+    if (resident && !vector_slots) {
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    }
     if (vector_slots) {
         int live = topk_limit > start ? topk_limit - start : 0;
         if (live > count) live = count;
@@ -208,8 +249,18 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
     tile_valid[get_subblockid()] = valid_bits;
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    if (bank == 0) set_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    else set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
+}
+[aicore] inline void finish_gather(const Cache &cache, int tile, int slot)
+{
+    int bank = tile & 1;
+    auto raw = (__ubuf__ uint8_t *)get_imm(kRaw) + bank * kRawBytes;
+    auto nz = (__ubuf__ bfloat16_t *)get_imm(kNz) + bank * (kNzBytes / 2);
+    auto valid = (__ubuf__ uint16_t *)get_imm(kValid) + bank * 128;
+    auto scales = (__ubuf__ bfloat16_t *)stats(256);
+    if (bank == 0) wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
+    else wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
     if (cache.row_bytes == 288) unpack_fp4_nz(raw, scales, nz, valid);
     else unpack_fp8_nz(raw, scales, nz, valid);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -226,10 +277,20 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
     set_flag(PIPE_V, PIPE_S, EVENT_ID1);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
 }
-[aicore] inline void gather_tile(const Params &p, int first_tiles, int request, int token, int t)
+[aicore] inline void issue_tile(const Params &p, int first_tiles, int request, int token, int t, bool resident)
 {
-    if (t < first_tiles) gather(p.original, request, token, t, t % kSlots);
-    else gather(p.compressed, request, token, t - first_tiles, t % kSlots);
+    if (t < first_tiles) issue_gather(p.original, request, token, t, t % kSlots, resident, 0, 768);
+    else issue_gather(p.compressed, request, token, t - first_tiles, t % kSlots, resident, (p.original.topk + 7) & ~7, 832);
+}
+[aicore] inline void finish_tile(const Params &p, int first_tiles, int t)
+{
+    if (t < first_tiles) finish_gather(p.original, t, t % kSlots);
+    else finish_gather(p.compressed, t - first_tiles, t % kSlots);
+}
+[aicore] inline void gather_tile(const Params &p, int first_tiles, int request, int token, int t, bool resident)
+{
+    issue_tile(p, first_tiles, request, token, t, resident);
+    finish_tile(p, first_tiles, t);
 }
 
 __simd_vf__ inline void softmax(__ubuf__ float *score, __ubuf__ uint32_t *mask_values,
@@ -272,13 +333,11 @@ __simd_vf__ inline void softmax(__ubuf__ float *score, __ubuf__ uint32_t *mask_v
         vcmp_gt(usable, maximum, lowest, mask);
         vsel(maximum, maximum, zero, usable);
         vsel(next_ref, maximum, next_ref, empty);
-        vsub(a, ref, next_ref, mask);
-        vexp(a, a, mask);
+        vexpdif(a, ref, next_ref, mask, __cce_simd::PART_EVEN);
         // Empty prior state contributes zero even if its old reference was huge.
         vsel(a, zero, a, empty);
         vmul(den, den, a, mask);
-        vsub(x, x, next_ref, mask);
-        vexp(x, x, mask);
+        vexpdif(x, x, next_ref, mask, __cce_simd::PART_EVEN);
         vsel(x, x, zero, valid);
         vcadd(sum, x, mask);
         vadd(den, den, sum, mask);
@@ -413,6 +472,7 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
         await_vectors(3);
 #elif defined(__DAV_VEC__)
         int request = request_for_token(p, token);
+        bool resident = prefetch_metadata(p, request, token);
         auto refs = stats(0), denoms = stats(32), alpha = stats(64), trigger = stats(96);
         auto masks = (__ubuf__ uint32_t *)stats(128);
         auto score = (__ubuf__ float *)get_imm(0);
@@ -431,11 +491,11 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
         }
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
-        gather_tile(p, first_tiles, request, token, 0);
-        if (tiles > 1) gather_tile(p, first_tiles, request, token, 1);
+        gather_tile(p, first_tiles, request, token, 0, resident);
+        if (tiles > 1) gather_tile(p, first_tiles, request, token, 1, resident);
         bool have_accumulator = false;
         for (int t = 0; t < tiles; ++t) {
-            if (t + 2 < tiles) gather_tile(p, first_tiles, request, token, t + 2);
+            if (t + 2 < tiles) issue_tile(p, first_tiles, request, token, t + 2, resident);
             wait_intra_block(PIPE_S, 0);
             auto tile_valid = (volatile __ssbuf__ uint32_t *)64 + (t % kSlots) * 2;
             masks[0] = tile_valid[0];
@@ -466,6 +526,7 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
             // UB probability is reused only after its MTE3 reader finishes.
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            if (t + 2 < tiles) finish_tile(p, first_tiles, t + 2);
         }
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);

@@ -258,3 +258,20 @@ def test_index_resolution_fallback(mode):
         impl_ref="torch_native",
         standard=STANDARD,
     )
+
+
+@pytest.mark.parametrize(
+    "extra_topk",
+    [640, 768],
+    ids=["resident-metadata-capacity", "metadata-capacity-fallback"],
+)
+def test_metadata_capacity(extra_topk):
+    require_distinct_impls(mixed_quant_sparse_flash_mla, "cce", "torch_native")
+    data, _ = generate_data(seq=2, main_topk=128, extra_topk=extra_topk)
+    check_accuracy(
+        mixed_quant_sparse_flash_mla,
+        kwargs=data,
+        impl="cce",
+        impl_ref="torch_native",
+        standard=STANDARD,
+    )
