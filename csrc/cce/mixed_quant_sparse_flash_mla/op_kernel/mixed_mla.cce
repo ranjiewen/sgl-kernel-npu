@@ -78,6 +78,23 @@ static_assert((kProbabilityL1 + 2 * kHeads * kKeys) * 2 <= 512 * 1024, "L1 budge
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
 }
+[aicore] inline bool consume_control(volatile __ssbuf__ uint32_t *control,
+                                    __cc__ float *accumulator, bool have_prior)
+{
+    await_vectors(6);
+    bool flush = control[0] || control[1];
+    control[2] = flush;
+    if (flush && have_prior) {
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        fix_to_vectors(accumulator, kDimension, kPartial);
+        notify_vectors(2);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+    }
+    notify_control(7);
+    return flush && have_prior;
+}
 #elif defined(__DAV_VEC__)
 // Per-head statistics and the local mask live outside all staging rings.
 [aicore] inline __ubuf__ float *stats(int offset)
@@ -118,6 +135,9 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
 [aicore] inline void gather(const Cache &cache, int request, int token, int tile, int slot)
 {
     int bank = tile & 1;
+    // Wait only when this NZ staging bank is about to be reused.
+    if (bank == 0) wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
+    else wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
     auto raw = (__ubuf__ uint8_t *)get_imm(kRaw) + bank * kRawBytes;
     auto nz = (__ubuf__ bfloat16_t *)get_imm(kNz) + bank * (kNzBytes / 2);
     auto valid = (__ubuf__ uint16_t *)stats(128);
@@ -199,10 +219,12 @@ __simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint3
                        + slot * kKeys * kDimension + get_subblockid() * kGatherRows * 16;
     copy_ubuf_to_cbuf(destination, nz, 0, 32, kGatherRows, 1, kKeys - kGatherRows);
     set_intra_block(PIPE_MTE3, 4);
-    // Scalar code reuses the validity words for the next gather/mask. A
-    // dependency on V alone does not delay those scalar stores.
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+    if (bank == 0) set_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
+    else set_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
+    // Metadata is consumed by V, while MTE3 reads only this bank's NZ data.
+    // Release scalar metadata after V, retaining the bank's MTE3 fence above.
+    set_flag(PIPE_V, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID1);
 }
 [aicore] inline void gather_tile(const Params &p, int first_tiles, int request, int token, int t)
 {
@@ -355,10 +377,15 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
             load_cbuf_to_cb(b, keys, 0, 0, 4, 32, 4, 4, false);
             set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            if (t > 0) wait_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
             mad(scores, a, b, kHeads, kDimension, kKeys, 0, false, false, true);
             set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
             wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            // Compute QK(t) while V finishes softmax(t-1). Its control
+            // acknowledgement also releases the previous score UB buffer.
+            if (t > 0 && consume_control(control, accumulator, t > 1)) initialize = true;
             fix_to_vectors(scores, kKeys, 0);
+            if (t + 1 < tiles) set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
             notify_vectors(0);
             set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
@@ -369,20 +396,8 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
                    accumulator, initialize);
                 initialize = false;
             }
-            await_vectors(6);
-            bool flush = control[0] || control[1];
-            control[2] = flush;
-            if (flush && t > 0) {
-                set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-                wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-                fix_to_vectors(accumulator, kDimension, kPartial);
-                notify_vectors(2);
-                initialize = true;
-            }
-            // SSBuffer has an S producer. The optional partial has its own
-            // FIX-ready event so these two visibility dependencies are explicit.
-            notify_control(7);
         }
+        if (consume_control(control, accumulator, tiles > 1)) initialize = true;
         await_vectors(1);
         pv(l1 + ((tiles - 1) % kSlots) * kKeys * kDimension,
            l1 + kProbabilityL1 + ((tiles - 1) & 1) * kHeads * kKeys,
@@ -414,6 +429,8 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
             if (!p.sinks || refs[r] == -__builtin_inff()) { refs[r] = 0.0f; denoms[r] = 0.0f; }
             else denoms[r] = 1.0f;
         }
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
         gather_tile(p, first_tiles, request, token, 0);
         if (tiles > 1) gather_tile(p, first_tiles, request, token, 1);
         bool have_accumulator = false;
@@ -450,6 +467,8 @@ extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
         }
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID2);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID3);
         set_intra_block(PIPE_V, 5);
         wait_intra_block(PIPE_S, 2);
         auto output = (__ubuf__ bfloat16_t *)get_imm(kNz);
