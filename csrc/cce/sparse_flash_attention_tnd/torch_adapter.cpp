@@ -12,7 +12,8 @@
 #include <tuple>
 #include "op_kernel/params.h"
 
-extern "C" aclError cce_launch_sfa_tnd(cce_sfa_tnd::Params, aclrtStream);
+extern "C" aclError cce_launch_sfa_tnd_m16(cce_sfa_tnd::Params, aclrtStream);
+extern "C" aclError cce_launch_sfa_tnd_m64(cce_sfa_tnd::Params, aclrtStream);
 
 namespace {
 using OptionalTensor = c10::optional<at::Tensor>;
@@ -103,7 +104,8 @@ std::tuple<at::Tensor, at::Tensor> attention(const at::Tensor &query, const at::
     p.tokens = tokens;
     p.heads = heads;
     p.batch = batch;
-    p.cores = std::min<int64_t>(cores, int64_t(tokens) * ((heads + 15) / 16));
+    const int tile = heads >= 32 ? 64 : 16;
+    p.cores = std::min<int64_t>(cores, int64_t(tokens) * ((heads + tile - 1) / tile));
     p.blocks = cache1.size(0);
     p.page_size = cache1.size(1);
     p.table_width = block_table.size(1);
@@ -116,7 +118,8 @@ std::tuple<at::Tensor, at::Tensor> attention(const at::Tensor &query, const at::
     for (auto *tensor : {&query, &cache1, &cache2, &block_table, &req_indices, &indices1, &indices2, &cu_seqlen})
         c10_npu::NPUCachingAllocator::recordStream(tensor->storage().data_ptr(), stream);
     if (cache1_seqlens) c10_npu::NPUCachingAllocator::recordStream(cache1_seqlens->storage().data_ptr(), stream);
-    TORCH_CHECK(cce_launch_sfa_tnd(p, stream.stream()) == ACL_SUCCESS, "CCE TND sparse attention launch failed");
+    auto status = tile == 64 ? cce_launch_sfa_tnd_m64(p, stream.stream()) : cce_launch_sfa_tnd_m16(p, stream.stream());
+    TORCH_CHECK(status == ACL_SUCCESS, "CCE TND sparse attention launch failed");
     return {out, lse};
 }
 }  // namespace

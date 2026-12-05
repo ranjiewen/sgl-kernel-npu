@@ -4,7 +4,7 @@ DSV4.1 sparse attention over two shared KV caches. Q, K and V all have width 512
 
 | Implementation | arch22 | arch35 |
 | --- | --- | --- |
-| `cce` | Unsupported | Unverified |
+| `cce` | Unsupported | Supported |
 | `torch_native` | Supported | Supported |
 
 ## Signature

@@ -29,6 +29,7 @@ def generate_data(
     lengths=(2, 0, 3, 1),
     page_size=7,
     return_lse=True,
+    kv_len=None,
 ):
     """Reference-prefill dimensions with synthetic request and page mappings.
 
@@ -38,7 +39,9 @@ def generate_data(
     with torch.device("cpu"):
         generator = torch.Generator(device="cpu").manual_seed(20261205)
         batch, tokens, dimension = len(lengths), sum(lengths), 512
-        blocks_per_request = max(3, (topk1 + page_size - 1) // page_size)
+        blocks_per_request = max(
+            3, ((topk1 if kv_len is None else kv_len) + page_size - 1) // page_size
+        )
         blocks = batch * blocks_per_request + 3
 
         def normal(shape):
@@ -63,7 +66,7 @@ def generate_data(
         return dict(
             query=normal((tokens, heads, dimension)),
             cache1=normal((blocks, page_size, 1, dimension)),
-            cache2=normal((batch + 5, 4, dimension)),
+            cache2=normal((2 * batch + 1, 4, dimension)),
             block_table=table.npu(),
             req_indices=(torch.arange(batch, dtype=torch.int32) * 2 + 1).npu(),
             cache1_topk_indices=idx1.npu(),
@@ -216,3 +219,67 @@ def test_dual_cache_tnd_validation(invalid):
         data["query"].requires_grad_(True)
     with pytest.raises((RuntimeError, ValueError)):
         sparse_flash_attention_tnd(**data, impl="cce")
+
+
+@pytest.mark.parametrize(
+    "batch,seq,heads",
+    [
+        (1, 1, 1),
+        (4, 1, 7),
+        (8, 4, 16),
+        (16, 1, 17),
+        (32, 4, 32),
+        (56, 1, 64),
+        (56, 4, 128),
+        (64, 1, 64),
+        (128, 1, 128),
+        (4, 16, 17),
+        (2, 64, 32),
+    ],
+)
+def test_sequence_batch_heads(batch, seq, heads):
+    lengths = tuple(seq if i % 5 != 2 else 0 for i in range(batch))
+    data = generate_data(heads=heads, topk1=65, lengths=lengths, page_size=128)
+    check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
+
+
+@pytest.mark.extra_checks
+@pytest.mark.parametrize("seq,heads", [(1024, 7), (8192, 16)])
+def test_long_sparse_prefill(seq, heads):
+    data = generate_data(
+        heads=heads, topk1=65, lengths=(seq, 0, seq // 2), page_size=128, kv_len=seq
+    )
+    require_test_impl(sparse_flash_attention_tnd, "cce")
+    actual = sparse_flash_attention_tnd(**data, impl="cce")
+    # Run the full packed query, independently check first/middle/last tokens
+    # of each nonempty request without an O(T) sequence of eager host syncs.
+    rows = [0, seq // 2, seq - 1, seq, seq + seq // 4, seq + seq // 2 - 1]
+    selected = torch.tensor(rows, dtype=torch.int64, device=data["query"].device)
+    ref_data = dict(data)
+    for key in ("query", "cache1_topk_indices", "cache2_topk_indices"):
+        ref_data[key] = data[key].index_select(0, selected)
+    ref_data["cu_seqlen"] = torch.tensor(
+        [0, 3, 3, 6], dtype=torch.int32, device=selected.device
+    )
+    expected = sparse_flash_attention_tnd(**ref_data, impl="torch_native")
+    assert_accuracy(
+        tuple(x.index_select(0, selected) for x in actual), expected, STANDARD
+    )
+
+
+@pytest.mark.extra_checks
+@pytest.mark.parametrize(
+    "topk1,topk2,kv_len",
+    [(4096, 4, None), (4097, 4, None), (33, 129, None), (33, 4, 8193)],
+    ids=[
+        "metadata-capacity",
+        "index-fallback",
+        "extra-index-fallback",
+        "table-fallback",
+    ],
+)
+def test_metadata_capacity(topk1, topk2, kv_len):
+    data = generate_data(
+        heads=17, topk1=topk1, topk2=topk2, lengths=(1,), kv_len=kv_len
+    )
+    check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
