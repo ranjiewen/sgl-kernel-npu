@@ -1,0 +1,218 @@
+"""Dual-cache TND addressing, common softmax, tails and stream coverage."""
+
+import math
+
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("torch_npu")
+
+from sgl_kernel_npu.operators.attention import sparse_flash_attention_tnd
+
+from tests.python.utils.accuracy import assert_accuracy, check_accuracy
+from tests.python.utils.common import require_test_impl
+from tests.python.utils.performance import check_performance
+from tests.python.utils.standards import AccuracyStandard
+
+STANDARD = {
+    "torch.bfloat16": AccuracyStandard(atol=0.006, rtol=0.02),
+    "torch.float32": AccuracyStandard(atol=0.003, rtol=0.002),
+}
+perf_shape = [(64, 2048, 4)]
+
+
+def generate_data(
+    heads=16,
+    topk1=33,
+    topk2=4,
+    *,
+    lengths=(2, 0, 3, 1),
+    page_size=7,
+    return_lse=True,
+):
+    """Reference-prefill dimensions with synthetic request and page mappings.
+
+    Empty requests, nonidentity page/request mappings and a non-power-of-two
+    page size distinguish logical positions from physical cache slots.
+    """
+    with torch.device("cpu"):
+        generator = torch.Generator(device="cpu").manual_seed(20261205)
+        batch, tokens, dimension = len(lengths), sum(lengths), 512
+        blocks_per_request = max(3, (topk1 + page_size - 1) // page_size)
+        blocks = batch * blocks_per_request + 3
+
+        def normal(shape):
+            return (torch.randn(shape, generator=generator) * 0.25).bfloat16().npu()
+
+        table = torch.randperm(blocks, generator=generator)[
+            : batch * blocks_per_request
+        ]
+        table = table.reshape(batch, blocks_per_request).int()
+        idx1 = torch.randint(
+            0, blocks_per_request * page_size, (tokens, topk1), generator=generator
+        ).int()
+        idx2 = torch.randint(0, 4, (tokens, topk2), generator=generator).int()
+        # Holes are masked individually, so valid entries after -1 still count.
+        if topk1 >= 3:
+            idx1[:, 0] = -1
+            idx1[:, 2] = blocks_per_request * page_size
+        if topk2 >= 3:
+            idx2[:, 0] = -1
+            idx2[:, 2] = 4
+        cu = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0).int()
+        return dict(
+            query=normal((tokens, heads, dimension)),
+            cache1=normal((blocks, page_size, 1, dimension)),
+            cache2=normal((batch + 5, 4, dimension)),
+            block_table=table.npu(),
+            req_indices=(torch.arange(batch, dtype=torch.int32) * 2 + 1).npu(),
+            cache1_topk_indices=idx1.npu(),
+            cache2_topk_indices=idx2.npu(),
+            cu_seqlen=cu.npu(),
+            cache1_seqlens=torch.full(
+                (batch,), blocks_per_request * page_size - 2, dtype=torch.int32
+            ).npu(),
+            softmax_scale=1.0 / math.sqrt(dimension),
+            return_softmax_lse=return_lse,
+        )
+
+
+@pytest.mark.parametrize(
+    "heads,topk1,topk2",
+    [
+        (1, 1, 1),
+        (7, 31, 4),
+        (16, 32, 0),
+        (17, 33, 4),
+        (32, 65, 3),
+        (128, 0, 4),
+        (64, 2048, 4),
+    ],
+)
+def test_dual_cache_tnd(heads, topk1, topk2):
+    data = generate_data(heads, topk1, topk2)
+    executor = check_accuracy(
+        sparse_flash_attention_tnd, kwargs=data, standard=STANDARD
+    )
+    check_performance(
+        executor,
+        enable_perf=(heads, topk1, topk2) in perf_shape,
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "all-invalid",
+        "empty-topk",
+        "empty-tokens",
+        "bad-pages",
+        "bad-requests",
+        "late-peak",
+        "late-first-valid",
+        "capacity-length",
+    ],
+)
+def test_dual_cache_tnd_boundaries(mode):
+    data = generate_data(topk1=65, topk2=4, lengths=(0, 1, 0, 2, 0))
+    if mode == "all-invalid":
+        data["cache1_topk_indices"].fill_(-1)
+        data["cache2_topk_indices"].fill_(-1)
+    elif mode == "empty-topk":
+        data = generate_data(topk1=0, topk2=0)
+    elif mode == "empty-tokens":
+        data = generate_data(lengths=(0, 0, 0))
+    elif mode == "bad-pages":
+        data["block_table"][:, 0] = -1
+        data["block_table"][:, 1] = data["cache1"].shape[0]
+    elif mode == "bad-requests":
+        data["req_indices"].fill_(data["cache2"].shape[0])
+    elif mode == "late-first-valid":
+        data["cache1_topk_indices"].fill_(-1)
+    elif mode == "capacity-length":
+        data["cache1_seqlens"] = None
+    else:
+        # The first tiles have low logits; the final cache2 tile dominates.
+        # A first-tile fixed-reference exponential would overflow here.
+        data["query"].fill_(1)
+        data["cache1"].fill_(-16)
+        data["cache2"].fill_(16)
+    executor = check_accuracy(
+        sparse_flash_attention_tnd, kwargs=data, standard=STANDARD
+    )
+    out, lse = executor()
+    if mode in ("all-invalid", "empty-topk"):
+        assert torch.count_nonzero(out).item() == 0
+        assert torch.isneginf(lse).all()
+
+
+def test_dual_cache_tnd_joint_softmax():
+    """One key per cache: the answer is the mean, with log(2) mass."""
+    require_test_impl(sparse_flash_attention_tnd, "cce")
+    data = generate_data(heads=17, topk1=1, topk2=1)
+    data["query"].zero_()
+    data["cache1"].fill_(2)
+    data["cache2"].fill_(6)
+    data["cache1_topk_indices"].zero_()
+    data["cache2_topk_indices"].fill_(3)
+    out, lse = sparse_flash_attention_tnd(**data, impl="cce")
+    torch.testing.assert_close(out, torch.full_like(out, 4), atol=0, rtol=0)
+    torch.testing.assert_close(
+        lse, torch.full_like(lse, math.log(2)), atol=1e-5, rtol=1e-5
+    )
+
+
+def test_dual_cache_tnd_duplicates_and_3d_indices():
+    data = generate_data(topk1=33, topk2=33, return_lse=False)
+    # Repeated candidates retain mass; no de-duplication across either source.
+    data["cache1_topk_indices"].fill_(0)
+    data["cache2_topk_indices"].fill_(2)
+    for name in ("cache1_topk_indices", "cache2_topk_indices"):
+        data[name] = data[name].unsqueeze(1)
+    check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
+
+
+@pytest.mark.extra_checks
+def test_dual_cache_tnd_nondefault_stream():
+    require_test_impl(sparse_flash_attention_tnd, "cce")
+    data = generate_data(heads=17)
+    expected = sparse_flash_attention_tnd(**data, impl="torch_native")
+    producer, consumer = torch.npu.Stream(), torch.npu.Stream()
+    producer.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(producer):
+        temporary = {
+            k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in data.items()
+        }
+    consumer.wait_stream(producer)
+    with torch.npu.stream(consumer):
+        actual = sparse_flash_attention_tnd(**temporary, impl="cce")
+        del temporary
+    # Try to reuse producer allocations while the consumer still reads them.
+    with torch.npu.stream(producer):
+        pressure = [torch.full_like(data["cache1"], float("nan")) for _ in range(4)]
+    torch.npu.current_stream().wait_stream(consumer)
+    assert_accuracy(actual, expected, STANDARD)
+    del pressure
+
+
+@pytest.mark.extra_checks
+@pytest.mark.parametrize(
+    "invalid", ["dtype", "strides", "cu-shape", "req-shape", "head-dim", "grad"]
+)
+def test_dual_cache_tnd_validation(invalid):
+    require_test_impl(sparse_flash_attention_tnd, "cce")
+    data = generate_data()
+    if invalid == "dtype":
+        data["cache2"] = data["cache2"].float()
+    elif invalid == "strides":
+        data["cache2"] = data["cache2"].transpose(0, 1).contiguous().transpose(0, 1)
+    elif invalid == "cu-shape":
+        data["cu_seqlen"] = data["cu_seqlen"][1:]
+    elif invalid == "req-shape":
+        data["req_indices"] = data["req_indices"].unsqueeze(1)
+    elif invalid == "head-dim":
+        data["query"] = data["query"][..., :64].contiguous()
+    else:
+        data["query"].requires_grad_(True)
+    with pytest.raises((RuntimeError, ValueError)):
+        sparse_flash_attention_tnd(**data, impl="cce")

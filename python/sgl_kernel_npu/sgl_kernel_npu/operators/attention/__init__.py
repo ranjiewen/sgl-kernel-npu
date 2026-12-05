@@ -52,6 +52,7 @@ from .rain_fusion_attention import rain_fusion_attention, rainfusionattention
 from .sparse_attn_sharedkv import sparse_attn_sharedkv
 from .sparse_block_estimate import sparse_block_estimate
 from .sparse_flash_attention import sparse_flash_attention
+from .sparse_flash_attention_tnd import sparse_flash_attention_tnd
 from .sparse_flash_mla import sparse_flash_mla
 from .sparse_flash_mla_metadata import (
     get_sparse_flash_mla_metadata_size,
@@ -104,6 +105,7 @@ __all__ = [
     "sparse_attn_sharedkv",
     "sparse_block_estimate",
     "sparse_flash_attention",
+    "sparse_flash_attention_tnd",
     "sparse_flash_mla",
     "sparse_flash_mla_metadata",
 ]
