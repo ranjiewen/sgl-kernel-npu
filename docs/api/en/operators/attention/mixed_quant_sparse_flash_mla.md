@@ -4,10 +4,11 @@
 
 | Implementation | ARCH22 / A3 | ARCH35 / A5 |
 | --- | --- | --- |
-| `cann_ops_transformers_cann920` | unsupported | supported |
-| `ops_transformers_cann910` | unsupported | supported |
-| `ascendc` | unsupported | supported |
-| `torch_native` | unsupported | supported |
+| `cann_ops_transformers_cann920` | Unsupported | Supported |
+| `ops_transformers_cann910` | Unsupported | Supported |
+| `ascendc` | Unsupported | Supported |
+| `cce` | Unsupported | Supported |
+| `torch_native` | Unsupported | Supported |
 
 ## Signature
 
@@ -78,6 +79,34 @@ Source: [sgl-kernel-npu DSpark device kernel](https://github.com/sgl-project/sgl
 ## torch_native
 
 Independent eager PyTorch reference for correctness; never an automatic production or graph-capture fallback. Metadata descriptors are not native tiling bytes. Modes outside the documented reference domain are rejected.
+
+## cce
+
+Select `impl="cce"` explicitly on ARCH35. `auto` retains its SDK-selected backend. This backend accepts FlashMLA V4.1 byte layouts, independently of the SDK-selected 608B/640B layouts above:
+
+| Cache | Bytes per row | Encoding |
+| --- | --- | --- |
+| Original | 528 | 512 E4M3 values followed by 16 E8M0 scales, one per 32 values |
+| Compressed | 528 or 288 | The same FP8 encoding, or 256 packed E2M1 bytes followed by 32 E4M3 scales, one per 16 values; even elements occupy the low nibble |
+
+Queries are contiguous BF16 `[T,H,512]` or `[B,S,H,512]`, with `H=64` or `128`. Both caches use contiguous `uint8` or `float8_e4m3fn` storage `[pages,page_size,1,row_bytes]`, `layout_kv="PA_BBND"`, and separate int32 page tables. Sparse indices are logical positions with shape `[T,1,K]`, including when queries use BSND. Each supplied cache needs its own indices and page table; original KV is required and compressed KV is optional. `K` may have a partial final tile. Negative/out-of-range positions and entries beyond the optional per-token top-k lengths are ignored. Optional `[B]` KV lengths limit visibility; without them the page table defines capacity.
+
+Use `ori_mask_mode=cmp_mask_mode=0`, `cmp_ratio=1`, `quant_mode=1`, and `rope_head_dim=64`. TND requires valid nondecreasing int32 `cu_seqlens_q` boundaries `[B+1]` covering all query tokens. BSND uses its fixed sequence dimension and does not accept cumulative boundaries. The backend does not accept opaque metadata, window/causal modes, residual caches or other scheduling hints. All device inputs must be on the query device in contiguous base-format storage; this is a forward-only backend.
+
+Both selected caches participate in one softmax. BF16 QK/PV use FP32 accumulation. Optional float32 per-head sinks participate in normalization and LSE. An empty row returns zeros and LSE `-inf`, or the sink logit when a sink is present. Output matches the query shape; requested LSE has shape `[T,H]`. The backend queries the actual Cube core count for scheduling.
+
+```python
+out, lse = mixed_quant_sparse_flash_mla(
+    q, ori_kv=fp8_cache, cmp_kv=fp4_cache,
+    ori_block_table=original_pages, cmp_block_table=compressed_pages,
+    ori_sparse_indices=original_indices, cmp_sparse_indices=compressed_indices,
+    seqused_ori_kv=original_lengths, seqused_cmp_kv=compressed_lengths,
+    layout_q="BSND", layout_kv="PA_BBND", ori_mask_mode=0, cmp_mask_mode=0,
+    softmax_scale=512**-0.5, return_softmax_lse=True, impl="cce",
+)
+```
+
+Build with `--arch-version 3510 --ops cce_mixed_quant_sparse_flash_mla`. The independent reference also decodes these two V4.1 layouts. Public-interface tests are in `tests/python/operators/attention/test_mixed_quant_sparse_flash_mla_cce.py`.
 
 ## Example
 

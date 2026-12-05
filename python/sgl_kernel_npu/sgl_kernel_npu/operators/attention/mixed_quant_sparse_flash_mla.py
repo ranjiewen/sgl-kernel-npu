@@ -223,6 +223,79 @@ def _torch_mixed_quant_sparse_flash_mla(q, **kwargs):
     return _torch_native_fn(q, **kwargs)
 
 
+@register_impl(
+    "attention.mixed_quant_sparse_flash_mla",
+    "cce",
+    supported_generations={Generation.ARCH35},
+)
+def _cce_mixed_quant_sparse_flash_mla(q, **kwargs):
+    """Explicit sparse V4.1 FP8/FP4 caches, decoded in on-chip memory."""
+    allowed = {
+        "ori_kv",
+        "cmp_kv",
+        "ori_block_table",
+        "cmp_block_table",
+        "ori_sparse_indices",
+        "cmp_sparse_indices",
+        "seqused_ori_kv",
+        "seqused_cmp_kv",
+        "ori_topk_length",
+        "cmp_topk_length",
+        "cu_seqlens_q",
+        "sinks",
+        "layout_q",
+        "layout_kv",
+        "quant_mode",
+        "rope_head_dim",
+        "cmp_ratio",
+        "softmax_scale",
+        "ori_mask_mode",
+        "cmp_mask_mode",
+        "ori_win_left",
+        "ori_win_right",
+        "return_softmax_lse",
+        "metadata",
+    }
+    unknown = kwargs.keys() - allowed
+    if unknown:
+        raise ValueError(f"CCE explicit sparse MLA does not accept {sorted(unknown)}")
+    if kwargs.get("metadata") is not None:
+        raise ValueError("CCE explicit sparse MLA does not accept opaque metadata")
+    for name, expected in (
+        ("quant_mode", 1),
+        ("rope_head_dim", 64),
+        ("cmp_ratio", 1),
+        ("ori_mask_mode", 0),
+        ("cmp_mask_mode", 0),
+        ("layout_kv", "PA_BBND"),
+    ):
+        if kwargs.get(name, expected) != expected:
+            raise ValueError(f"CCE explicit sparse MLA requires {name}={expected!r}")
+    layout = kwargs.get("layout_q", "TND")
+    if layout not in ("TND", "BSND") or q.dim() != (3 if layout == "TND" else 4):
+        raise ValueError("layout_q must match a TND or BSND query")
+    for name in ("ori_kv", "ori_block_table", "ori_sparse_indices"):
+        if kwargs.get(name) is None:
+            raise ValueError(f"CCE explicit sparse MLA requires {name}")
+    return torch.ops.cce.mixed_quant_sparse_flash_mla(
+        q,
+        kwargs["ori_kv"],
+        kwargs["ori_sparse_indices"],
+        kwargs["ori_block_table"],
+        kwargs.get("seqused_ori_kv"),
+        kwargs.get("ori_topk_length"),
+        kwargs.get("cmp_kv"),
+        kwargs.get("cmp_sparse_indices"),
+        kwargs.get("cmp_block_table"),
+        kwargs.get("seqused_cmp_kv"),
+        kwargs.get("cmp_topk_length"),
+        kwargs.get("cu_seqlens_q"),
+        kwargs.get("sinks"),
+        kwargs["softmax_scale"],
+        kwargs.get("return_softmax_lse", False),
+    )
+
+
 @register_operator("attention.mixed_quant_sparse_flash_mla")
 def mixed_quant_sparse_flash_mla(
     q,
@@ -236,7 +309,9 @@ def mixed_quant_sparse_flash_mla(
 ):
     """Compute A5 mixed-quant sparse attention; return output and LSE.
 
-    impl: auto (SDK-selected), ops_transformers_cann910, ascendc, cann_ops_transformers_cann920, or torch_native.
+    impl: auto (SDK-selected), ops_transformers_cann910, ascendc,
+    cann_ops_transformers_cann920, cce, or torch_native.
+    cce uses explicit sparse FlashMLA V4.1 FP8/FP4 KV formats on arch35.
     torch_native is an eager correctness reference, not a graph fallback.
     """
     return get_impl_by_name("attention.mixed_quant_sparse_flash_mla", impl)(

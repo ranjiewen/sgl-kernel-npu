@@ -7,6 +7,7 @@
 | `cann_ops_transformers_cann920` | 不支持 | 支持 |
 | `ops_transformers_cann910` | 不支持 | 支持 |
 | `ascendc` | 不支持 | 支持 |
+| `cce` | 不支持 | 支持 |
 | `torch_native` | 不支持 | 支持 |
 
 ## 接口
@@ -78,6 +79,34 @@ Source: [sgl-kernel-npu DSpark device kernel](https://github.com/sgl-project/sgl
 ## torch_native
 
 独立 eager PyTorch 参考；仅用于正确性检查，不自动替代生产实现，也不保证图捕获。元数据描述对象不等价于原生 tiling 字节。上述参考支持域外的模式会明确拒绝。
+
+## cce
+
+在 ARCH35 上显式指定 `impl="cce"`；`auto` 仍按 SDK 选择原后端。本实现读取 FlashMLA V4.1 字节布局，与前文的 608B/640B SDK 布局分别定义：
+
+| 缓存 | 每行字节数 | 编码 |
+| --- | --- | --- |
+| 原始缓存 | 528 | 512 个 E4M3 值，后接 16 个 E8M0 scale，每 32 个值共享一个 scale |
+| 压缩缓存 | 528 或 288 | 同一 FP8 编码，或 256 字节打包 E2M1，后接 32 个 E4M3 scale，每 16 个值共享一个 scale；偶数位置放在低半字节 |
+
+Q 为连续 BF16 `[T,H,512]` 或 `[B,S,H,512]`，`H` 为 64 或 128。缓存为连续 `uint8` 或 `float8_e4m3fn` `[pages,page_size,1,row_bytes]`，使用 `layout_kv="PA_BBND"` 及各自的 int32 页表。两组稀疏索引均为逻辑位置，形状为 `[T,1,K]`，BSND 查询也采用该形状。原始缓存必填，压缩缓存可选；每组缓存必须同时提供索引和页表。K 支持尾块。负数、越界索引以及可选逐 token Top-K 长度之外的条目被忽略。可选 `[B]` KV 长度限制可见范围；未提供时使用页表容量。
+
+要求 `ori_mask_mode=cmp_mask_mode=0`、`cmp_ratio=1`、`quant_mode=1`、`rope_head_dim=64`。TND 必须提供有效、非递减且覆盖全部查询 token 的 int32 `cu_seqlens_q[B+1]`；BSND 使用固定序列维度，不接受累积边界。不接受原生 opaque metadata、窗口/因果模式、残余缓存及其他调度提示。设备输入必须与 Q 同设备，采用连续基础格式；仅支持前向计算。
+
+两组缓存参与同一次 softmax，QK/PV 使用 BF16 乘法和 FP32 累加。可选逐 head FP32 sink 参与归一化和 LSE。空行输出零，LSE 为 `-inf`；若提供 sink，空行 LSE 为该 sink 值。输出与 Q 同形状，所请求的 LSE 为 `[T,H]`。调度从运行时读取实际 Cube 核数。
+
+```python
+out, lse = mixed_quant_sparse_flash_mla(
+    q, ori_kv=fp8_cache, cmp_kv=fp4_cache,
+    ori_block_table=original_pages, cmp_block_table=compressed_pages,
+    ori_sparse_indices=original_indices, cmp_sparse_indices=compressed_indices,
+    seqused_ori_kv=original_lengths, seqused_cmp_kv=compressed_lengths,
+    layout_q="BSND", layout_kv="PA_BBND", ori_mask_mode=0, cmp_mask_mode=0,
+    softmax_scale=512**-0.5, return_softmax_lse=True, impl="cce",
+)
+```
+
+构建时选择 `--arch-version 3510 --ops cce_mixed_quant_sparse_flash_mla`。独立参考也支持上述两种 V4.1 布局；公开接口测试位于 `tests/python/operators/attention/test_mixed_quant_sparse_flash_mla_cce.py`。
 
 ## 示例
 

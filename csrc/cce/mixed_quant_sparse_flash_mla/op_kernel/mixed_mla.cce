@@ -1,0 +1,474 @@
+// Native CCE implementation for dav-3510. The gather/softmax/skip-scale
+// algorithm follows FlashMLA's published Ascend design; byte layouts are
+// FlashMLA V4.1 FP8 (528B) and FP4 (288B).
+#include <acl/acl.h>
+#include <cstdint>
+#include "params.h"
+#include "packed_kv.h"
+
+namespace cce_mixed_mla {
+constexpr int kHeads = 64, kVectorHeads = 32, kKeys = 64, kDimension = 512;
+constexpr int kSlots = 4;
+constexpr int kQueryL1 = kSlots * kKeys * kDimension;
+constexpr int kProbabilityL1 = kQueryL1 + kHeads * kDimension;
+constexpr int kPartial = 8192, kAccumulator = 73728, kProbability = 139264;
+constexpr int kStats = 143360, kRaw = 147456, kNz = 182272;
+constexpr int kRawBytes = 17408, kNzBytes = 33792;
+static_assert(kNz + 2 * kNzBytes <= 253952, "UB including the VF reserve");
+static_assert((kProbabilityL1 + 2 * kHeads * kKeys) * 2 <= 512 * 1024, "L1 budget");
+
+[aicore] inline void notify_vectors(int event)
+{
+    set_intra_block(PIPE_FIX, event);
+    set_intra_block(PIPE_FIX, event + 16);
+}
+[aicore] inline void await_vectors(int event)
+{
+    wait_intra_block(PIPE_S, event);
+    wait_intra_block(PIPE_S, event + 16);
+}
+[aicore] inline void notify_control(int event)
+{
+    set_intra_block(PIPE_S, event);
+    set_intra_block(PIPE_S, event + 16);
+}
+[aicore] inline int request_for_token(const Params &p, int token)
+{
+    if (p.sequence) return token / p.sequence;
+    auto cu = (__gm__ int32_t *)p.cu_query;
+    int lo = 0, hi = p.batch;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (cu[mid] <= token) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+[aicore] inline int64_t physical_slot(const Cache &cache, int request, int index, int position,
+                                     int topk_limit, int64_t length, __ubuf__ int32_t *table)
+{
+    if (index >= cache.topk || index >= topk_limit) return -1;
+    if (position < 0 || position / cache.page_size >= cache.table_width) return -1;
+    if (position >= length) return -1;
+    int logical_page = position / cache.page_size;
+    int page = table ? table[logical_page]
+                     : ((__gm__ int32_t *)cache.table)[int64_t(request) * cache.table_width + logical_page];
+    if (page < 0 || page >= cache.pages) return -1;
+    return int64_t(page) * cache.page_size + position % cache.page_size;
+}
+
+#if defined(__DAV_CUBE__)
+[aicore] inline void fix_to_vectors(__cc__ float *source, int columns, int ub_offset)
+{
+    set_loop3_para(uint64_t{1});
+    copy_matrix_cc_to_ub((__ubuf__ float *)get_imm(ub_offset), source, 0, columns,
+                         kHeads, columns, kHeads, 1, false, 0, 0, 0, 0, false, true,
+                         0, 0, false, false, 0, false, false, false, false, false, false);
+}
+[aicore] inline void pv(__cbuf__ bfloat16_t *keys, __cbuf__ bfloat16_t *probability,
+                       __cc__ float *accumulator, bool initialize)
+{
+    auto a = (__ca__ bfloat16_t *)get_imm(0);
+    auto b = (__cb__ bfloat16_t *)get_imm(0);
+    load_cbuf_to_ca(a, probability, 0, 0, 4, 4, 4, 4, 0);
+    load_cbuf_to_cb(b, keys, 0, 0, 4, 32, 4, 32, true);
+    set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+    mad(accumulator, a, b, kHeads, kKeys, kDimension, 0, false, false, initialize);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+}
+#elif defined(__DAV_VEC__)
+// Per-head statistics and the local mask live outside all staging rings.
+[aicore] inline __ubuf__ float *stats(int offset)
+{
+    return (__ubuf__ float *)get_imm(kStats) + offset;
+}
+__simd_vf__ inline void resolve_slots(__ubuf__ uint32_t *indices, __ubuf__ uint32_t *table,
+                                     __ubuf__ uint32_t *flags, uint32_t count,
+                                     uint32_t capacity, uint32_t pages, int16_t shift,
+                                     uint32_t page_mask)
+{
+    auto mask = pset_b32(__cce_simd::PAT_ALL);
+    vector_u32 position, ordinal, bad, zero, one, page_index, page, offset, slot, flag;
+    vector_bool keep;
+    vlds(position, indices, 0, __cce_simd::NORM);
+    vci(reinterpret_cast<vector_s32 &>(ordinal), int32_t{0}, __cce_simd::INC_ORDER);
+    vbr(bad, uint32_t{0xffffffff}); vbr(zero, uint32_t{0}); vbr(one, uint32_t{1});
+    vcmps_lt(keep, ordinal, count, mask);
+    vsel(position, position, bad, keep);
+    vcmps_lt(keep, position, capacity, mask);
+    vshrs(page_index, position, shift, mask);
+    vsel(page_index, page_index, zero, keep);
+    // vgather2 offsets are in uint32 elements, not bytes.
+    vgather2(page, table, page_index, mask);
+    vsel(page, page, bad, keep);
+    vcmps_lt(keep, page, pages, mask);
+    vsel(page, page, zero, keep);
+    vshls(page, page, shift, mask);
+    vector_u32 mask_value;
+    vbr(mask_value, page_mask);
+    vand(offset, position, mask_value, mask);
+    vadd(slot, page, offset, mask);
+    vsel(slot, slot, bad, keep);
+    vsel(flag, one, zero, keep);
+    vsts(slot, indices, 0, __cce_simd::NORM_B32, mask);
+    vsts(flag, flags, 0, __cce_simd::NORM_B32, mask);
+}
+[aicore] inline void gather(const Cache &cache, int request, int token, int tile, int slot)
+{
+    int bank = tile & 1;
+    auto raw = (__ubuf__ uint8_t *)get_imm(kRaw) + bank * kRawBytes;
+    auto nz = (__ubuf__ bfloat16_t *)get_imm(kNz) + bank * (kNzBytes / 2);
+    auto valid = (__ubuf__ uint16_t *)stats(128);
+    auto scales = (__ubuf__ bfloat16_t *)stats(256);
+    // Keep each tile's validity beside its L1 ring slot. QK-ready is issued
+    // only after both gathers finish, so both V consumers can reuse these
+    // flags without repeating logical-index/page-table GM lookups.
+    auto tile_valid = (volatile __ssbuf__ uint32_t *)64 + slot * 2;
+    uint32_t valid_bits = 0;
+    int start = tile * kKeys + get_subblockid() * kGatherRows;
+    auto indices = (__ubuf__ int32_t *)stats(192);
+    // Page metadata occupies scale scratch only until dequantization starts.
+    // The gather's trailing MTE3->S fence protects the next reuse.
+    auto table = cache.table_width <= 64 ? (__ubuf__ int32_t *)scales : nullptr;
+    int count = cache.topk - start;
+    if (count < 0) count = 0;
+    if (count > kGatherRows) count = kGatherRows;
+    for (int r = count; r < kGatherRows; ++r) indices[r] = -1;
+    if (count) copy_gm_to_ubuf_align_v2(indices,
+        (__gm__ int32_t *)cache.indices + int64_t(token) * cache.topk + start,
+        0, 1, count * 4, 0, 0, false, 0, 0, 0);
+    if (table) copy_gm_to_ubuf_align_v2(table,
+        (__gm__ int32_t *)cache.table + int64_t(request) * cache.table_width,
+        0, 1, cache.table_width * 4, 0, 0, false, 0, 0, 0);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    int topk_limit = cache.topk_lengths ? ((__gm__ int32_t *)cache.topk_lengths)[token] : cache.topk;
+    int64_t length = cache.lengths ? ((__gm__ int32_t *)cache.lengths)[request]
+                                  : int64_t(cache.table_width) * cache.page_size;
+    bool vector_slots = table && (cache.page_size & (cache.page_size - 1)) == 0
+                        && int64_t(cache.pages) * cache.page_size <= 2147483647
+                        && int64_t(cache.table_width) * cache.page_size <= 2147483647;
+    if (vector_slots) {
+        int live = topk_limit > start ? topk_limit - start : 0;
+        if (live > count) live = count;
+        int64_t capacity = int64_t(cache.table_width) * cache.page_size;
+        if (length < capacity) capacity = length;
+        if (capacity < 0) capacity = 0;
+        int16_t shift = 0;
+        for (int size = cache.page_size; size > 1; size >>= 1) ++shift;
+        resolve_slots((__ubuf__ uint32_t *)indices, (__ubuf__ uint32_t *)table,
+                      (__ubuf__ uint32_t *)valid, live, uint32_t(capacity), cache.pages,
+                      shift, cache.page_size - 1);
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    }
+    for (int r = 0; r < kGatherRows; r += 2) {
+        int64_t a = vector_slots ? indices[r]
+                                : physical_slot(cache, request, start + r, indices[r], topk_limit, length, table);
+        int64_t b = vector_slots ? indices[r + 1]
+                                : physical_slot(cache, request, start + r + 1, indices[r + 1], topk_limit, length, table);
+        uint32_t va = a >= 0, vb = b >= 0;
+        ((__ubuf__ uint32_t *)valid)[r / 2] = va | (vb << 16);
+        valid_bits |= (va << r) | (vb << (r + 1));
+        int64_t safe_a = a >= 0 ? a : 0, safe_b = b >= 0 ? b : 0;
+        auto source = (__gm__ uint8_t *)cache.data;
+        if (safe_b > safe_a) {
+            copy_gm_to_ubuf_align_v2(raw + r * kRawStride, source + safe_a * cache.row_bytes,
+                                     0, 2, cache.row_bytes, 0, 0, false, 0,
+                                     (safe_b - safe_a) * cache.row_bytes, kRawStride);
+        } else {
+            copy_gm_to_ubuf_align_v2(raw + r * kRawStride, source + safe_a * cache.row_bytes,
+                                     0, 1, cache.row_bytes, 0, 0, false, 0, 0, 0);
+            copy_gm_to_ubuf_align_v2(raw + (r + 1) * kRawStride, source + safe_b * cache.row_bytes,
+                                     0, 1, cache.row_bytes, 0, 0, false, 0, 0, 0);
+        }
+    }
+    tile_valid[get_subblockid()] = valid_bits;
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    if (cache.row_bytes == 288) unpack_fp4_nz(raw, scales, nz, valid);
+    else unpack_fp8_nz(raw, scales, nz, valid);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    // Each column group has 33 rows in UB; discard only its padding row.
+    auto destination = (__cbuf__ bfloat16_t *)get_imm(0)
+                       + slot * kKeys * kDimension + get_subblockid() * kGatherRows * 16;
+    copy_ubuf_to_cbuf(destination, nz, 0, 32, kGatherRows, 1, kKeys - kGatherRows);
+    set_intra_block(PIPE_MTE3, 4);
+    // Scalar code reuses the validity words for the next gather/mask. A
+    // dependency on V alone does not delay those scalar stores.
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID1);
+}
+[aicore] inline void gather_tile(const Params &p, int first_tiles, int request, int token, int t)
+{
+    if (t < first_tiles) gather(p.original, request, token, t, t % kSlots);
+    else gather(p.compressed, request, token, t - first_tiles, t % kSlots);
+}
+
+__simd_vf__ inline void softmax(__ubuf__ float *score, __ubuf__ uint32_t *mask_values,
+                               __ubuf__ float *refs, __ubuf__ float *denoms,
+                               __ubuf__ float *alpha, __ubuf__ float *trigger,
+                               __ubuf__ bfloat16_t *probability, float scale)
+{
+    auto mask = pset_b32(__cce_simd::PAT_ALL);
+    vector_u32 low_bits, high_bits, bitfield, lane, shift, thirty_one, one_bit;
+    vector_bool valid, first_half;
+    vlds(low_bits, mask_values, 0, __cce_simd::BRC_B32);
+    vlds(high_bits, mask_values + 1, 0, __cce_simd::BRC_B32);
+    vci(reinterpret_cast<vector_s32 &>(lane), int32_t{0}, __cce_simd::INC_ORDER);
+    vcmps_lt(first_half, lane, uint32_t{32}, mask);
+    vsel(bitfield, low_bits, high_bits, first_half);
+    vbr(thirty_one, uint32_t{31}); vbr(one_bit, uint32_t{1});
+    vand(shift, lane, thirty_one, mask);
+    vshr(bitfield, bitfield, reinterpret_cast<vector_s32 &>(shift), mask);
+    vand(bitfield, bitfield, one_bit, mask);
+    vcmps_eq(valid, bitfield, uint32_t{1}, mask);
+    vector_f32 zero, one, lowest, factor, threshold, any;
+    vbr(zero, 0.0f); vbr(one, 1.0f); vbr(lowest, -3.402823466e38f);
+    vbr(factor, scale); vbr(threshold, 6.0f); vbr(any, 0.0f);
+    for (int r = 0; r < kVectorHeads; ++r) {
+        vector_f32 x, maximum, ref, den, delta, a, next_ref, sum, change;
+        vector_bool empty, rescale, usable;
+        vlds(x, score + r * kKeys, 0, __cce_simd::NORM);
+        vmul(x, x, factor, mask);
+        vsel(x, x, lowest, valid);
+        vcmax(maximum, x, mask);
+        vdup(maximum, maximum, mask, __cce_simd::POS_LOWEST, __cce_simd::MODE_ZEROING);
+        vlds(ref, refs + r, 0, __cce_simd::BRC_B32);
+        vlds(den, denoms + r, 0, __cce_simd::BRC_B32);
+        vcmps_eq(empty, den, 0.0f, mask);
+        vsub(delta, maximum, ref, mask);
+        vcmp_gt(rescale, delta, threshold, mask);
+        vsel(change, one, zero, rescale);
+        vmax(any, any, change, mask);
+        vsel(next_ref, maximum, ref, rescale);
+        vcmp_gt(usable, maximum, lowest, mask);
+        vsel(maximum, maximum, zero, usable);
+        vsel(next_ref, maximum, next_ref, empty);
+        vsub(a, ref, next_ref, mask);
+        vexp(a, a, mask);
+        // Empty prior state contributes zero even if its old reference was huge.
+        vsel(a, zero, a, empty);
+        vmul(den, den, a, mask);
+        vsub(x, x, next_ref, mask);
+        vexp(x, x, mask);
+        vsel(x, x, zero, valid);
+        vcadd(sum, x, mask);
+        vadd(den, den, sum, mask);
+        vsts(den, denoms + r, 0, __cce_simd::ONEPT_B32, mask);
+        vsts(next_ref, refs + r, 0, __cce_simd::ONEPT_B32, mask);
+        vsts(a, alpha + r, 0, __cce_simd::ONEPT_B32, mask);
+        vector_bf16 packed;
+        vcvt(packed, x, mask, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+        vsts(packed, probability + r * kKeys, 0, __cce_simd::PK_B32, mask);
+    }
+    vsts(any, trigger, 0, __cce_simd::ONEPT_B32, mask);
+}
+__simd_vf__ inline void update_accumulator(__ubuf__ float *acc, __ubuf__ float *partial,
+                                           __ubuf__ float *alpha, bool first_flush)
+{
+    auto mask = pset_b32(__cce_simd::PAT_ALL);
+    for (int r = 0; r < kVectorHeads; ++r) {
+        vector_f32 a;
+        vlds(a, alpha + r, 0, __cce_simd::BRC_B32);
+        for (int c = 0; c < kDimension; c += 64) {
+            vector_f32 value, previous;
+            vlds(value, partial + r * kDimension + c, 0, __cce_simd::NORM);
+            if (!first_flush) {
+                vlds(previous, acc + r * kDimension + c, 0, __cce_simd::NORM);
+                vadd(value, value, previous, mask);
+            }
+            vmul(value, value, a, mask);
+            vsts(value, acc + r * kDimension + c, 0, __cce_simd::NORM_B32, mask);
+        }
+    }
+}
+__simd_vf__ inline void finish(__ubuf__ float *acc, __ubuf__ float *partial,
+                              __ubuf__ float *refs, __ubuf__ float *denoms,
+                              __ubuf__ bfloat16_t *output, __ubuf__ float *lse,
+                              bool have_accumulator)
+{
+    auto mask = pset_b32(__cce_simd::PAT_ALL);
+    vector_f32 zero, negative_inf;
+    vbr(zero, 0.0f); vbr(negative_inf, -__builtin_inff());
+    for (int r = 0; r < kVectorHeads; ++r) {
+        vector_f32 denominator, ref, logsum;
+        vector_bool empty;
+        vlds(denominator, denoms + r, 0, __cce_simd::BRC_B32);
+        vcmps_eq(empty, denominator, 0.0f, mask);
+        vlds(ref, refs + r, 0, __cce_simd::BRC_B32);
+        vln(logsum, denominator, mask);
+        vadd(logsum, logsum, ref, mask);
+        vsel(logsum, negative_inf, logsum, empty);
+        vsts(logsum, lse + r, 0, __cce_simd::ONEPT_B32, mask);
+        for (int c = 0; c < kDimension; c += 64) {
+            vector_f32 value, previous;
+            vlds(value, partial + r * kDimension + c, 0, __cce_simd::NORM);
+            if (have_accumulator) {
+                vlds(previous, acc + r * kDimension + c, 0, __cce_simd::NORM);
+                vadd(value, value, previous, mask);
+            }
+            vdiv(value, value, denominator, mask);
+            vsel(value, zero, value, empty);
+            vector_bf16 packed;
+            vcvt(packed, value, mask, __cce_simd::RoundRType(), __cce_simd::RS_DISABLE, __cce_simd::PART_EVEN);
+            vsts(packed, output + r * kDimension + c, 0, __cce_simd::PK_B32, mask);
+        }
+    }
+}
+#endif
+}  // namespace cce_mixed_mla
+
+extern "C" __global__ [aicore] __mix__(1, 2) void cce_mixed_sparse_mla(cce_mixed_mla::Params p)
+{
+    using namespace cce_mixed_mla;
+    int first_tiles = (p.original.topk + kKeys - 1) / kKeys;
+    int tiles = first_tiles + (p.compressed.topk + kKeys - 1) / kKeys;
+    auto control = (volatile __ssbuf__ uint32_t *)0;
+    for (int job = get_block_idx(); job < p.tokens * (p.heads / kHeads); job += p.cores) {
+        int token = job / (p.heads / kHeads), head = (job % (p.heads / kHeads)) * kHeads;
+#if defined(__DAV_CUBE__)
+        auto l1 = (__cbuf__ bfloat16_t *)get_imm(0);
+        auto query = l1 + kQueryL1;
+        auto a = (__ca__ bfloat16_t *)get_imm(0);
+        auto b = (__cb__ bfloat16_t *)get_imm(0);
+        auto scores = (__cc__ float *)get_imm(0);
+        auto accumulator = (__cc__ float *)get_imm(16384);
+        set_mte2_nz_para((uint64_t(kHeads) << 32) | (uint64_t{1} << 16) | 1);
+        copy_gm_to_cbuf_multi_nd2nz((__cbuf__ half *)query,
+            (__gm__ half *)p.query + (int64_t(token) * p.heads + head) * kDimension,
+            0, kDimension * 2, 0, kHeads, kDimension, 0, false);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        load_cbuf_to_ca(a, query, 0, 0, 4, 32, 4, 4, 0);
+        bool initialize = true;
+        for (int t = 0; t < tiles; ++t) {
+            await_vectors(4);
+            // PV reuses the first 8KiB of A; the remaining query stays resident.
+            if (t > 1) load_cbuf_to_ca(a, query, 0, 0, 4, 4, 4, 4, 0);
+            auto keys = l1 + (t % kSlots) * kKeys * kDimension;
+            load_cbuf_to_cb(b, keys, 0, 0, 4, 32, 4, 4, false);
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            mad(scores, a, b, kHeads, kDimension, kKeys, 0, false, false, true);
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            fix_to_vectors(scores, kKeys, 0);
+            notify_vectors(0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            if (t > 0) {
+                await_vectors(1);
+                pv(l1 + ((t - 1) % kSlots) * kKeys * kDimension,
+                   l1 + kProbabilityL1 + ((t - 1) & 1) * kHeads * kKeys,
+                   accumulator, initialize);
+                initialize = false;
+            }
+            await_vectors(6);
+            bool flush = control[0] || control[1];
+            control[2] = flush;
+            if (flush && t > 0) {
+                set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+                fix_to_vectors(accumulator, kDimension, kPartial);
+                notify_vectors(2);
+                initialize = true;
+            }
+            // SSBuffer has an S producer. The optional partial has its own
+            // FIX-ready event so these two visibility dependencies are explicit.
+            notify_control(7);
+        }
+        await_vectors(1);
+        pv(l1 + ((tiles - 1) % kSlots) * kKeys * kDimension,
+           l1 + kProbabilityL1 + ((tiles - 1) & 1) * kHeads * kKeys,
+           accumulator, initialize);
+        // A last-tile rescale can still be reading the previous partial in
+        // Vector UB. Do not overwrite it with the final FIX until both
+        // consumers have acknowledged that read.
+        await_vectors(5);
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        fix_to_vectors(accumulator, kDimension, kPartial);
+        notify_vectors(2);
+        await_vectors(3);
+#elif defined(__DAV_VEC__)
+        int request = request_for_token(p, token);
+        auto refs = stats(0), denoms = stats(32), alpha = stats(64), trigger = stats(96);
+        auto masks = (__ubuf__ uint32_t *)stats(128);
+        auto score = (__ubuf__ float *)get_imm(0);
+        auto partial = (__ubuf__ float *)get_imm(kPartial);
+        auto accumulator = (__ubuf__ float *)get_imm(kAccumulator);
+        auto probability = (__ubuf__ bfloat16_t *)get_imm(kProbability);
+        if (p.sinks) {
+            copy_gm_to_ubuf_align_v2(refs, (__gm__ float *)p.sinks + head + get_subblockid() * kVectorHeads,
+                                     0, 1, kVectorHeads * 4, 0, 0, false, 0, 0, 0);
+            set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+        }
+        for (int r = 0; r < kVectorHeads; ++r) {
+            if (!p.sinks || refs[r] == -__builtin_inff()) { refs[r] = 0.0f; denoms[r] = 0.0f; }
+            else denoms[r] = 1.0f;
+        }
+        gather_tile(p, first_tiles, request, token, 0);
+        if (tiles > 1) gather_tile(p, first_tiles, request, token, 1);
+        bool have_accumulator = false;
+        for (int t = 0; t < tiles; ++t) {
+            if (t + 2 < tiles) gather_tile(p, first_tiles, request, token, t + 2);
+            wait_intra_block(PIPE_S, 0);
+            auto tile_valid = (volatile __ssbuf__ uint32_t *)64 + (t % kSlots) * 2;
+            masks[0] = tile_valid[0];
+            masks[1] = tile_valid[1];
+            set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            softmax(score, masks, refs, denoms, alpha, trigger, probability, p.scale);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            auto pl1 = (__cbuf__ bfloat16_t *)get_imm(kProbabilityL1 * 2)
+                       + (t & 1) * kHeads * kKeys + get_subblockid() * kVectorHeads * 16;
+            for (int c = 0; c < 4; ++c)
+                copy_ubuf_to_cbuf(pl1 + c * kHeads * 16, probability + c * 16,
+                                  0, kVectorHeads, 1, 3, 0);
+            set_intra_block(PIPE_MTE3, 1);
+            set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            control[get_subblockid()] = trigger[0] != 0.0f;
+            set_intra_block(PIPE_S, 6);
+            wait_intra_block(PIPE_S, 7);
+            if (control[2] && t > 0) {
+                wait_intra_block(PIPE_S, 2);
+                update_accumulator(accumulator, partial, alpha, !have_accumulator);
+                have_accumulator = true;
+                set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+                wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+            }
+            // UB probability is reused only after its MTE3 reader finishes.
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        }
+        set_intra_block(PIPE_V, 5);
+        wait_intra_block(PIPE_S, 2);
+        auto output = (__ubuf__ bfloat16_t *)get_imm(kNz);
+        auto lse = stats(96);
+        finish(accumulator, partial, refs, denoms, output, lse, have_accumulator);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        int64_t row = int64_t(token) * p.heads + head + get_subblockid() * kVectorHeads;
+        copy_ubuf_to_gm_align_v2((__gm__ bfloat16_t *)p.output + row * kDimension, output,
+                                 0, 1, kVectorHeads * kDimension * 2, 0, 0, 0);
+        if (p.lse) copy_ubuf_to_gm_align_v2((__gm__ float *)p.lse + row, lse, 0, 1, kVectorHeads * 4, 0, 0, 0);
+        set_intra_block(PIPE_MTE3, 3);
+#endif
+        pipe_barrier(PIPE_ALL);
+    }
+}
+
+extern "C" aclError cce_launch_mixed_mla(cce_mixed_mla::Params p, aclrtStream stream)
+{
+    cce_mixed_sparse_mla<<<p.cores, nullptr, stream>>>(p);
+    return aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL);
+}
