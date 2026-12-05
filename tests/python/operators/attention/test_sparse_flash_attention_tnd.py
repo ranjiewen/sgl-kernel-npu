@@ -336,3 +336,58 @@ def test_sink_bm_validation(invalid):
         data["bm"] = 8
     with pytest.raises((RuntimeError, ValueError)):
         sparse_flash_attention_tnd(**data, impl="cce")
+
+
+@pytest.mark.parametrize("topk1", [1021, 1024, 1025])
+@pytest.mark.parametrize("bm", [16, 32, 64])
+@pytest.mark.parametrize("sink", [False, True])
+def test_cache2_tail_joint_mass(topk1, bm, sink):
+    data = generate_data(heads=65, topk1=topk1, topk2=3, lengths=(1, 0, 1))
+    data["bm"] = bm
+    data["query"].zero_()
+    data["cache1"].fill_(2)
+    data["cache1_topk_indices"].zero_()
+    for slot, value in enumerate((4, 8, 16)):
+        data["cache2"][:, slot].fill_(value)
+    data["cache2_topk_indices"] = (
+        torch.arange(3, dtype=torch.int32, device=data["query"].device)
+        .expand(2, 3)
+        .contiguous()
+    )
+    if sink:
+        data["attn_sink"] = torch.zeros(
+            65, dtype=torch.float32, device=data["query"].device
+        )
+    execute = check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
+    out, lse = execute()
+    mass = topk1 + 3 + int(sink)
+    torch.testing.assert_close(
+        out, torch.full_like(out, (2 * topk1 + 28) / mass), atol=0.006, rtol=0.02
+    )
+    torch.testing.assert_close(
+        lse, torch.full_like(lse, math.log(mass)), atol=0.003, rtol=0.002
+    )
+
+
+@pytest.mark.parametrize("bm", [16, 32, 64])
+@pytest.mark.parametrize("sink", [False, True])
+def test_multiple_rescale_with_cache2_tail(bm, sink):
+    data = generate_data(heads=17, topk1=129, topk2=3, lengths=(1,), page_size=128)
+    device = data["query"].device
+    data["query"].fill_(1)
+    data["softmax_scale"] = 1.0 / 512
+    data["bm"] = bm
+    positions = torch.arange(129, dtype=torch.int64, device=device)
+    pages = data["block_table"][0, positions // 128].long()
+    values = ((positions // 32 - 2) * 7).to(torch.bfloat16)
+    data["cache1"][pages, positions % 128, 0, :] = values[:, None].expand(-1, 512)
+    data["cache1_topk_indices"] = positions.int().unsqueeze(0)
+    data["cache2"].fill_(14)
+    data["cache2_topk_indices"] = torch.arange(
+        3, dtype=torch.int32, device=device
+    ).unsqueeze(0)
+    if sink:
+        data["attn_sink"] = torch.linspace(
+            -7, 14, 17, dtype=torch.float32, device=device
+        )
+    check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)

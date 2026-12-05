@@ -116,6 +116,7 @@ std::tuple<at::Tensor, at::Tensor> attention(const at::Tensor &query, const at::
     p.cores = std::min<int64_t>(cores, int64_t(tokens) * ((heads + tile - 1) / tile));
     p.blocks = cache1.size(0);
     p.page_size = cache1.size(1);
+    p.page_shift = (p.page_size & (p.page_size - 1)) == 0 ? __builtin_ctz(static_cast<unsigned>(p.page_size)) : -1;
     p.table_width = block_table.size(1);
     p.max_reqs = cache2.size(0);
     p.topk1 = topk1;
