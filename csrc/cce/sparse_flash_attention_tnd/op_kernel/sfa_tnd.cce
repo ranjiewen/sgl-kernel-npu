@@ -58,8 +58,8 @@ static_assert(BM * D * 2 <= 64 * 1024, "query L0A budget");
     int position = resident ? ((__ubuf__ int32_t *)get_imm(U_META))[4096 + ordinal]
                             : ((__gm__ int32_t *)p.indices2)[int64_t(token) * p.topk2 + ordinal];
     int req = mapped_req;
-    if (position < 0 || position >= 4 || req < 0 || req >= p.max_reqs) return -1;
-    return int64_t(req) * 4 + position;
+    if (position < 0 || position >= 3 || req < 0 || req >= p.max_reqs) return -1;
+    return int64_t(req) * 3 + position;
 }
 
 #if defined(__DAV_CUBE__)
@@ -275,6 +275,15 @@ extern "C" __global__ [aicore] __mix__(1, 2) void sfa_tnd(cce_sfa_tnd::Params p)
         auto out = (__ubuf__ bfloat16_t *)get_imm(U_RAW);
         initialize(acc, stats);
         set_flag(PIPE_V, PIPE_S, EVENT_ID0); wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        if (p.sinks) {
+            for (int r = 0; r < VM && head + get_subblockid() * VM + r < p.heads; ++r) {
+                float sink = ((__gm__ float *)p.sinks)[head + get_subblockid() * VM + r];
+                stats[r] = sink == -__builtin_inff() ? 0.0f : sink;
+                stats[VM + r] = sink == -__builtin_inff() ? 0.0f : 1.0f;
+            }
+            set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        }
         int request = request_for_token(p, token);
         bool resident = prefetch_metadata(p, request, token);
         int mapped_req = request >= 0 ? ((__gm__ int32_t *)p.req_indices)[request] : -1;

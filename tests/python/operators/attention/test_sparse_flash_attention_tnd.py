@@ -54,19 +54,19 @@ def generate_data(
         idx1 = torch.randint(
             0, blocks_per_request * page_size, (tokens, topk1), generator=generator
         ).int()
-        idx2 = torch.randint(0, 4, (tokens, topk2), generator=generator).int()
+        idx2 = torch.randint(0, 3, (tokens, topk2), generator=generator).int()
         # Holes are masked individually, so valid entries after -1 still count.
         if topk1 >= 3:
             idx1[:, 0] = -1
             idx1[:, 2] = blocks_per_request * page_size
         if topk2 >= 3:
             idx2[:, 0] = -1
-            idx2[:, 2] = 4
+            idx2[:, 2] = 3
         cu = torch.tensor([0, *lengths], dtype=torch.int32).cumsum(0).int()
         return dict(
             query=normal((tokens, heads, dimension)),
             cache1=normal((blocks, page_size, 1, dimension)),
-            cache2=normal((2 * batch + 1, 4, dimension)),
+            cache2=normal((2 * batch + 1, 3, dimension)),
             block_table=table.npu(),
             req_indices=(torch.arange(batch, dtype=torch.int32) * 2 + 1).npu(),
             cache1_topk_indices=idx1.npu(),
@@ -157,7 +157,7 @@ def test_dual_cache_tnd_joint_softmax():
     data["cache1"].fill_(2)
     data["cache2"].fill_(6)
     data["cache1_topk_indices"].zero_()
-    data["cache2_topk_indices"].fill_(3)
+    data["cache2_topk_indices"].fill_(2)
     out, lse = sparse_flash_attention_tnd(**data, impl="cce")
     torch.testing.assert_close(out, torch.full_like(out, 4), atol=0, rtol=0)
     torch.testing.assert_close(
@@ -179,6 +179,9 @@ def test_dual_cache_tnd_duplicates_and_3d_indices():
 def test_dual_cache_tnd_nondefault_stream():
     require_test_impl(sparse_flash_attention_tnd, "cce")
     data = generate_data(heads=17)
+    data["attn_sink"] = torch.linspace(
+        -1, 1, 17, device=data["query"].device, dtype=torch.float32
+    )
     expected = sparse_flash_attention_tnd(**data, impl="torch_native")
     producer, consumer = torch.npu.Stream(), torch.npu.Stream()
     producer.wait_stream(torch.npu.current_stream())
@@ -283,3 +286,53 @@ def test_metadata_capacity(topk1, topk2, kv_len):
         heads=17, topk1=topk1, topk2=topk2, lengths=(1,), kv_len=kv_len
     )
     check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
+
+
+@pytest.mark.parametrize("bm", [None, 16, 32, 64])
+@pytest.mark.parametrize(
+    "mode", ["finite", "disabled", "sink-only", "late-sink", "empty-topk"]
+)
+@pytest.mark.parametrize("heads", [17, 128])
+def test_sink_and_bm(bm, mode, heads):
+    data = generate_data(heads=heads, topk1=65, topk2=3, lengths=(1, 0, 2))
+    data["bm"] = bm
+    data["attn_sink"] = torch.linspace(
+        -2, 2, heads, device=data["query"].device, dtype=torch.float32
+    )
+    if mode == "empty-topk":
+        for key in ("cache1_topk_indices", "cache2_topk_indices"):
+            data[key] = data[key].new_empty((data["query"].shape[0], 0))
+    elif mode == "disabled":
+        data["attn_sink"].fill_(float("-inf"))
+    elif mode == "sink-only":
+        data["cache1_topk_indices"].fill_(-1)
+        data["cache2_topk_indices"].fill_(-1)
+    elif mode == "late-sink":
+        data["attn_sink"].fill_(1000)
+    check_accuracy(sparse_flash_attention_tnd, kwargs=data, standard=STANDARD)
+
+
+@pytest.mark.parametrize("invalid", ["sink-dtype", "sink-shape", "old-cache2", "bm"])
+def test_sink_bm_validation(invalid):
+    require_test_impl(sparse_flash_attention_tnd, "cce")
+    data = generate_data()
+    if invalid == "sink-dtype":
+        data["attn_sink"] = torch.zeros(
+            16, dtype=torch.bfloat16, device=data["query"].device
+        )
+    elif invalid == "sink-shape":
+        data["attn_sink"] = torch.zeros(
+            15, dtype=torch.float32, device=data["query"].device
+        )
+    elif invalid == "old-cache2":
+        data["cache2"] = torch.zeros(
+            data["cache2"].shape[0],
+            4,
+            512,
+            dtype=torch.bfloat16,
+            device=data["query"].device,
+        )
+    else:
+        data["bm"] = 8
+    with pytest.raises((RuntimeError, ValueError)):
+        sparse_flash_attention_tnd(**data, impl="cce")

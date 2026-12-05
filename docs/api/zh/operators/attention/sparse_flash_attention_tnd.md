@@ -16,7 +16,7 @@ out, lse = sparse_flash_attention_tnd(
     query, cache1, cache2, block_table, req_indices,
     cache1_topk_indices, cache2_topk_indices, cu_seqlen,
     *, cache1_seqlens=None, softmax_scale=None,
-    return_softmax_lse=False, impl="auto",
+    return_softmax_lse=False, attn_sink=None, bm=None, impl="auto",
 )
 ```
 
@@ -52,11 +52,11 @@ lse[t] = logsumexp(logits)
 | --- | --- | --- |
 | `query` | `[T,H,512]`，BF16 | TND query；CCE 支持 `1 <= H <= 128`、`T >= 0`。 |
 | `cache1` | `[num_blocks,page_size,1,512]`，BF16 | 分页共享 KV；两个容量维必须大于 0，page_size 不要求是 2 的幂。 |
-| `cache2` | `[max_reqs,4,512]`，BF16 | 请求槽位共享 KV；`max_reqs > 0`。 |
+| `cache2` | `[max_reqs,3,512]`，BF16 | 请求槽位共享 KV；`max_reqs > 0`。 |
 | `block_table` | `[B,max_blocks]`，INT32 | 当前 batch 的逻辑 block 到物理 block 映射；两个维度必须大于 0。 |
 | `req_indices` | `[B]`，INT32 | 当前 batch 的请求到 cache2 请求池行的映射。 |
 | `cache1_topk_indices` | `[T,K1]` 或 `[T,1,K1]`，INT32 | 请求内的逻辑 token 索引；`K1 >= 0`。 |
-| `cache2_topk_indices` | `[T,K2]` 或 `[T,1,K2]`，INT32 | 请求内槽位 `0..3`；`K2 >= 0`，允许重复。 |
+| `cache2_topk_indices` | `[T,K2]` 或 `[T,1,K2]`，INT32 | 请求内槽位 `0..2`；`K2 >= 0`，允许重复。 |
 | `cu_seqlen` | `[B+1]`，INT32 | 从 0 开始、以 T 结束的非递减前缀和；允许空请求。调用方必须保证这些值有效，CCE 不同步到 CPU 检查。 |
 | `cache1_seqlens` | `[B]`，INT32 / `None` | 可选的请求有效 KV 长度，屏蔽最后一页的无效 token；默认按 block_table 容量裁剪。 |
 | `softmax_scale` | float / `None` | 默认 `1/sqrt(512)`；必须是 FP32 可表示的正有限值。 |
@@ -89,14 +89,20 @@ from sgl_kernel_npu.operators.attention import sparse_flash_attention_tnd
 
 q = torch.randn(3, 64, 512, dtype=torch.bfloat16, device="npu")
 c1 = torch.randn(6, 16, 1, 512, dtype=q.dtype, device=q.device)
-c2 = torch.randn(8, 4, 512, dtype=q.dtype, device=q.device)
+c2 = torch.randn(8, 3, 512, dtype=q.dtype, device=q.device)
 table = torch.tensor([[2, 0], [4, 1]], dtype=torch.int32, device=q.device)
 req = torch.tensor([3, 1], dtype=torch.int32, device=q.device)
 cu = torch.tensor([0, 2, 3], dtype=torch.int32, device=q.device)
 i1 = torch.tensor([[0, 17], [2, -1], [5, 16]], dtype=torch.int32, device=q.device)
-i2 = torch.tensor([[0, 3], [1, -1], [2, 0]], dtype=torch.int32, device=q.device)
+i2 = torch.tensor([[0, 2], [1, -1], [2, 0]], dtype=torch.int32, device=q.device)
 out, lse = sparse_flash_attention_tnd(
     q, c1, c2, table, req, i1, i2, cu,
     return_softmax_lse=True, impl="cce",
 )
 ```
+
+## Sink 与 BM
+
+`attn_sink` 为可选 FP32 `[H]` 张量，与 query 位于同一设备。每个 head 的值作为额外 logit 参与共同 softmax，其 V 为零；返回 LSE 包含 sink。使用有限值或负无穷（禁用该 head 的 sink）。仅有有限 sink 时输出为零、LSE 等于 sink。
+
+`bm=None` 自动选择：H≥32 使用 64，否则使用 16；也可显式传入 `bm=16`、`bm=32` 或 `bm=64`，均支持尾部 head。其他取值会被拒绝。cache2 固定为 3 个槽位，旧的 4 槽位形状不再接受。

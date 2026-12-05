@@ -50,13 +50,15 @@ def sparse_flash_attention_tnd(
     cache1_seqlens=None,
     softmax_scale=None,
     return_softmax_lse=False,
+    attn_sink=None,
+    bm=None,
     impl="auto",
 ):
     """Return (attention [T,H,512], optional FP32 LSE [T,H]).
 
     cache1: [blocks,page_size,1,D], addressed by request-local token indices
-    through block_table [B,max_blocks]. cache2: [max_reqs,4,D], addressed by
-    req_indices [B] and per-query slot indices in [0,4). Both top-k tensors
+    through block_table [B,max_blocks]. cache2: [max_reqs,3,D], addressed by
+    req_indices [B] and per-query slot indices in [0,3). Both top-k tensors
     have shape [T,K] or [T,1,K]; invalid entries are masked independently.
     cu_seqlen is an int32 [B+1] prefix sum including 0 and T. Duplicate indices
     retain their multiplicity. Causality must be encoded in the selections.
@@ -66,6 +68,10 @@ def sparse_flash_attention_tnd(
     """
     if query.dim() != 3 or query.shape[-1] != 512:
         raise ValueError("query must have TND shape [T,H,512]")
+    if bm is not None and (
+        not isinstance(bm, int) or isinstance(bm, bool) or bm not in (16, 32, 64)
+    ):
+        raise ValueError("bm must be None, 16, 32 or 64")
     dimension = query.shape[-1]
     softmax_scale = (
         1.0 / math.sqrt(dimension) if softmax_scale is None else softmax_scale
@@ -84,4 +90,6 @@ def sparse_flash_attention_tnd(
         cache1_seqlens,
         softmax_scale,
         return_softmax_lse,
+        attn_sink,
+        0 if bm is None else bm,
     )

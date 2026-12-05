@@ -15,6 +15,8 @@ def sparse_flash_attention_tnd(
     cache1_seqlens,
     softmax_scale,
     return_softmax_lse,
+    attn_sink=None,
+    bm=0,
 ):
     tokens, heads, dimension = query.shape
     batch, table_width = block_table.shape
@@ -47,7 +49,7 @@ def sparse_flash_attention_tnd(
             first = flat_cache1[slots].float()
             req = int(req_indices[request])
             extra = indices2[token]
-            extra = extra[(extra >= 0) & (extra < 4)]
+            extra = extra[(extra >= 0) & (extra < 3)]
             second = (
                 cache2[req, extra].float()
                 if 0 <= req < cache2.shape[0]
@@ -55,9 +57,15 @@ def sparse_flash_attention_tnd(
             )
             selected = torch.cat((first, second), dim=0)
             if selected.shape[0] == 0:
+                if return_softmax_lse and attn_sink is not None:
+                    lse[token] = attn_sink
                 continue
             logits = query[token].float() @ selected.T * softmax_scale
-            out[token] = (torch.softmax(logits, dim=-1) @ selected).to(query.dtype)
+            if attn_sink is not None:
+                logits = torch.cat((logits, attn_sink.float()[:, None]), dim=-1)
+            out[token] = (
+                torch.softmax(logits, dim=-1)[:, : selected.shape[0]] @ selected
+            ).to(query.dtype)
             if return_softmax_lse:
                 lse[token] = torch.logsumexp(logits, dim=-1)
     return out, lse

@@ -4,7 +4,7 @@ sgl_register_operator(
     SUPPORTED_ARCHS 3510
     TORCH_ADAPTER torch_adapter.cpp
 )
-foreach(tile IN ITEMS 16 64)
+foreach(tile IN ITEMS 16 32 64)
     if(tile EQUAL 16)
         set(keys 32)
     else()
